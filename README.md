@@ -125,6 +125,12 @@ does not carry the Pinhole key. Persist the receiver's `IdentityKeySeed` to keep
 the same ID across restarts. Ordinary `pinhole1:` tickets still work without this
 discovery lookup.
 
+Android accepts Tailcat DERP candidates (wire kind 5) in v1–v3 Pinhole tickets
+and authenticated path announcements from Pinhole.Net `6c7a776` onward. It uses
+the direct and iroh relay paths also advertised by the peer. For older
+OpusVoice builds, configure the .NET peer with `DerpRelayUrls = []` before
+sharing a ticket. CI tests against Pinhole.Net `73e50fb` with iroh-relay 1.3.0.
+
 The app uses iroh-compatible discovery and relay packets with Pinhole's session
 protocol above them. An unchanged native iroh application endpoint needs its own
 compatible packet protocol engine; sharing a relay or endpoint ID does not change
