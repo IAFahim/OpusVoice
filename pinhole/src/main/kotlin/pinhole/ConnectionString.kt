@@ -10,7 +10,8 @@ enum class CandidateKind(val wire: Int) {
     Direct(1),
     Reflexive(2),
     Relay(3),
-    IrohRelay(4);
+    IrohRelay(4),
+    DerpRelay(5);
 
     companion object {
         fun fromWire(value: Int): CandidateKind? = entries.firstOrNull { it.wire == value }
@@ -142,10 +143,10 @@ class ConnectionString(
                         reader.shortText() // username
                         reader.shortText() // credential
                     }
-                    CandidateKind.IrohRelay -> {
+                    CandidateKind.IrohRelay, CandidateKind.DerpRelay -> {
                         relayUrl = validateIrohUrl(URI.create(reader.shortText()))
                         relayKey = reader.bytes(KEY_LENGTH)
-                        IrohEncoding.key(IrohEncoding.hex(relayKey))
+                        if (kind == CandidateKind.IrohRelay) IrohEncoding.key(IrohEncoding.hex(relayKey))
                     }
                     else -> {}
                 }
@@ -174,7 +175,7 @@ class ConnectionString(
                     write(candidate.kind.wire)
                     when (candidate.kind) {
                         CandidateKind.Direct, CandidateKind.Reflexive -> {}
-                        CandidateKind.IrohRelay -> {
+                        CandidateKind.IrohRelay, CandidateKind.DerpRelay -> {
                             val url = validateIrohUrl(requireNotNull(candidate.relayUrl)).toASCIIString().toByteArray(Charsets.US_ASCII)
                             val key = requireNotNull(candidate.relayKey)
                             require(url.size <= 64 && key.size == KEY_LENGTH)

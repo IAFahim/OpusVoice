@@ -7,6 +7,7 @@ public enum CandidateKind
     Reflexive = 2,
     Relay = 3,
     IrohRelay = 4,
+    DerpRelay = 5,
 }
 
 /// <summary>NAT classification hint embedded by the publisher; Symmetric means a direct punch is hopeless.</summary>
