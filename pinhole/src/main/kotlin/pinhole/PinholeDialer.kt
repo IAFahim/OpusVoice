@@ -332,7 +332,7 @@ class PinholeDialer(
                 require(peer.endpointKey == null || MessageDigest.isEqual(key, peer.endpointKey))
                 listOf(IrohPath.Relay(it.relayUrl ?: return@flatMap emptyList(), IrohEncoding.hex(key)))
             }
-            CandidateKind.Relay -> emptyList() // TURN uses a different transport.
+            CandidateKind.Relay, CandidateKind.DerpRelay -> emptyList()
         }
     }
 

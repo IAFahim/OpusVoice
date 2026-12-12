@@ -7,6 +7,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URI
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -141,7 +142,7 @@ class PortMappingTest {
                 assertEquals("withdrawn", events.poll(1600, TimeUnit.MILLISECONDS))
                 assertNull(mapper.current)
             } finally { mapper.close(); assertTrue(mapper.awaitStopped()) }
-            assertTrue(gateway.requests.toList().any { ByteBuffer.wrap(it).getInt(4) == 0 })
+            assertTrue(gateway.pcpRelease.await(2, TimeUnit.SECONDS), "gateway did not receive the PCP release")
         }
     }
 
@@ -157,7 +158,7 @@ class PortMappingTest {
                     assertEquals("withdrawn", events.poll(2, TimeUnit.SECONDS))
                     assertEquals("45002", events.poll(2, TimeUnit.SECONDS))
                 } finally { mapper.close(); assertTrue(mapper.awaitStopped()) }
-                assertTrue(old.requests.toList().any { ByteBuffer.wrap(it).getInt(4) == 0 })
+                assertTrue(old.pcpRelease.await(2, TimeUnit.SECONDS), "old gateway did not receive the PCP release")
             }
         }
     }
@@ -250,10 +251,14 @@ class PortMappingTest {
         val socket = DatagramSocket(InetSocketAddress(listen, 0))
         val address get() = socket.localSocketAddress as InetSocketAddress
         val requests = LinkedBlockingQueue<ByteArray>()
+        val pcpRelease = CountDownLatch(1)
         private val worker = thread(isDaemon = true) {
             while (!socket.isClosed) try {
                 val packet = DatagramPacket(ByteArray(2048), 2048); socket.receive(packet)
                 val bytes = packet.data.copyOf(packet.length); requests.add(bytes)
+                if (bytes.size >= 8 && bytes[0].toInt() == 2 && ByteBuffer.wrap(bytes).getInt(4) == 0) {
+                    pcpRelease.countDown()
+                }
                 respond(bytes, packet.socketAddress as InetSocketAddress, socket)?.let { socket.send(DatagramPacket(it, it.size, packet.socketAddress)) }
             } catch (_: java.io.IOException) { }
         }

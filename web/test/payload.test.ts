@@ -4,8 +4,41 @@ import { parseConnectionString, parseQrPayload, tryParseConnectionString } from 
 // The same vector the Android app tests against (QrPayloadTest.kt).
 const TICKET =
   'pinhole1:AwPvzauJZ0UjAQECBMCoASrIIgEEywBxB8giAgECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5-gIGCg4Q'
+const NET_DERP_TICKET =
+  'pinhole1:AwPvzauJZ0UjAQECBP____8AAAUVaHR0cHM6Ly9kZXJwLmV4YW1wbGUvAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAEwAACCtBFAQECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q'
 
 describe('pinhole tickets', () => {
+  it('recognizes a Pinhole.Net DERP ticket and retains its direct candidate and keys', () => {
+    const reference = parseConnectionString(TICKET)
+    expect(parseQrPayload(NET_DERP_TICKET)).toEqual({
+      kind: 'pinhole-ticket',
+      ticket: NET_DERP_TICKET,
+      parsed: {
+        ...reference,
+        endpointKey: Uint8Array.from({ length: 32 }, (_, index) => index + 101),
+        candidates: [
+          { kind: 'derp-relay', host: '255.255.255.255', port: 0 },
+          { kind: 'direct', host: '192.0.2.10', port: 53317 },
+        ],
+      },
+    })
+  })
+
+  it('validates relay URLs and key lengths for both relay kinds', () => {
+    function relayTicket(kind: number, url: string, keyLength = 32): string {
+      const payload = [1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 4, 127, 0, 0, 1, 0, 0, kind,
+        url.length, ...Array.from(url, c => c.charCodeAt(0)), ...new Uint8Array(keyLength)]
+      return `pinhole1:${btoa(String.fromCharCode(...payload)).replace(/\+/g, '-').replace(/\//g, '_')}`
+    }
+
+    for (const kind of [4, 5]) {
+      expect(tryParseConnectionString(relayTicket(kind, 'http://[::1]:3340'))).not.toBeNull()
+      expect(tryParseConnectionString(relayTicket(kind, 'http://relay.example.org'))).toBeNull()
+      expect(tryParseConnectionString(relayTicket(kind, 'https://relay.example.org/?q=1'))).toBeNull()
+      expect(tryParseConnectionString(relayTicket(kind, 'https://relay.example.org', 31))).toBeNull()
+    }
+  })
+
   it('is recognized and parsed', () => {
     const payload = parseQrPayload(TICKET)
     expect(payload.kind).toBe('pinhole-ticket')
