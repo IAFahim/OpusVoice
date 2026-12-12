@@ -55,6 +55,22 @@ class RtpSendActivityTest {
     }
 
     @Test
+    fun batchedRelayConfirmationsGiveAStableSendRateBetweenPolls() {
+        repeat(12) { poll ->
+            now = (poll + 1) * 100L
+            if (poll % 3 == 2) activity.sent("Relay peer", 300, packets = 3)
+            activity.snapshot(expectingAudio = true)
+        }
+        now += 100
+        assertEquals(8.0, activity.snapshot(expectingAudio = true).telemetry.sendBitrateKbps, 0.01)
+        now += 100
+        assertEquals(8.0, activity.snapshot(expectingAudio = true).telemetry.sendBitrateKbps, 0.01)
+        now += 100
+        activity.sent("Relay peer", 300, packets = 3)
+        assertEquals(8.0, activity.snapshot(expectingAudio = true).telemetry.sendBitrateKbps, 0.01)
+    }
+
+    @Test
     fun expectedAudioWithoutSendsSurfacesAStall() {
         assertNull(activity.snapshot(expectingAudio = true).error)
         now += 2_000

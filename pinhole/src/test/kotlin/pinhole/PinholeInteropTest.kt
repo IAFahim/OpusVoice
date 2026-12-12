@@ -55,6 +55,8 @@ class PinholeInteropTest {
                         val error = assertFailsWith<IllegalArgumentException> { dialer.connect() }
                         assertTrue(error.message.orEmpty().contains("signature"), "expected signature rejection: " + error.message)
                         assertTrue(!dialer.isConnected)
+                    } else if (parts[0] == "pinhole-slow-relay-confirmation") {
+                        confirmsMediaAfterSlowRelayReplies(dialer)
                     } else {
                         roundTrip(dialer)
                         if (gateway != null) {
@@ -88,6 +90,36 @@ class PinholeInteropTest {
             println("interop: candidate ${it.kind} ${it.address}")
         }
         try { roundTrip(dialer) } finally { dialer.close() }
+    }
+
+    private fun confirmsMediaAfterSlowRelayReplies(dialer: PinholeDialer) {
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val confirmed = CountDownLatch(2)
+        val sends = ConcurrentLinkedQueue<Triple<IrohPath, Int, Int>>()
+        dialer.connect()
+        val path = dialer.connectedPath
+        assertTrue(path is IrohPath.Relay)
+        dialer.onReceived = {
+            entered.countDown()
+            check(resume.await(10, TimeUnit.SECONDS))
+        }
+        try {
+            dialer.send(ByteArray(16))
+            assertTrue(entered.await(5, TimeUnit.SECONDS), "relay did not echo the primer")
+            dialer.onDataSent = { route, bytes, packets ->
+                sends.add(Triple(route, bytes, packets))
+                confirmed.countDown()
+            }
+            dialer.send(ByteArray(60))
+            Thread.sleep(350)
+            dialer.send(ByteArray(120))
+            assertTrue(!confirmed.await(1_200, TimeUnit.MILLISECONDS), "media confirmed before processing PONGs")
+        } finally {
+            resume.countDown()
+        }
+        assertTrue(confirmed.await(5, TimeUnit.SECONDS), "both slow relay probes must confirm media")
+        assertEquals(listOf(Triple(path, 60, 1), Triple(path, 120, 1)), sends.sortedBy { it.second })
     }
 
     private fun roundTrip(dialer: PinholeDialer) {

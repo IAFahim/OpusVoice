@@ -78,10 +78,10 @@ class PinholeDialer(
     private var acceptedPack: ByteArray? = null
     private var hsckFrame: ByteArray? = null
     private var answerPunc: ByteArray? = null
-    private data class RelayProbe(val timestamp: Long, val bytes: Int, val packets: Int)
+    private data class RelaySendBatch(val bytes: Int, val packets: Int)
     private val relaySendLock = Any()
     private var relaySendPath: IrohPath.Relay? = null
-    private var relayProbe: RelayProbe? = null
+    private val relayProbes = mutableMapOf<Long, RelaySendBatch>()
     private var lastRelayProbeNanos: Long? = null
     private var unconfirmedBytes = 0
     private var unconfirmedPackets = 0
@@ -180,15 +180,17 @@ class PinholeDialer(
     private fun sendTrackedRelayData(path: IrohPath.Relay, body: ByteArray) {
         if (relaySendPath != path) resetRelaySends(path)
         val now = System.nanoTime()
-        if (relayProbe?.let { now - it.timestamp >= 1_000_000_000L } == true) resetRelaySends(path)
         unconfirmedBytes += body.size
         unconfirmedPackets++
-        if (relayProbe == null && lastRelayProbeNanos?.let { now - it < 300_000_000L } != true) {
+        if (lastRelayProbeNanos?.let { now - it < RELAY_PROBE_INTERVAL_NANOS } != true) {
+            relayProbes.keys.removeAll { now - it >= RELAY_PROBE_TIMEOUT_NANOS }
             val data = sealedFrame(FRAME_DATA, body)
             val ping = sealedFrame(FRAME_PING, uLongLe(now.toULong()))
             checkSent(transport.sendRelayPair(path, data, ping))
             lastRelayProbeNanos = now
-            relayProbe = RelayProbe(now, unconfirmedBytes, unconfirmedPackets)
+            relayProbes[now] = RelaySendBatch(unconfirmedBytes, unconfirmedPackets)
+            unconfirmedBytes = 0
+            unconfirmedPackets = 0
             lastSendNanos = now
         } else {
             sendSealed(FRAME_DATA, body, path)
@@ -197,7 +199,7 @@ class PinholeDialer(
 
     private fun resetRelaySends(path: IrohPath.Relay?) {
         relaySendPath = path
-        relayProbe = null
+        relayProbes.clear()
         lastRelayProbeNanos = null
         unconfirmedBytes = 0
         unconfirmedPackets = 0
@@ -205,12 +207,11 @@ class PinholeDialer(
 
     private fun confirmRelaySends(from: IrohPath.Relay, timestamp: Long, now: Long) {
         synchronized(relaySendLock) {
-            val probe = relayProbe ?: return
-            if (from != relaySendPath || timestamp != probe.timestamp || now - timestamp >= 1_000_000_000L) return
-            relayProbe = null
-            unconfirmedBytes -= probe.bytes
-            unconfirmedPackets -= probe.packets
-            onDataSent?.invoke(from, probe.bytes, probe.packets)
+            if (from != relaySendPath || from != peerPath) return
+            val batch = relayProbes.remove(timestamp) ?: return
+            if (now - timestamp < RELAY_PROBE_TIMEOUT_NANOS) {
+                onDataSent?.invoke(from, batch.bytes, batch.packets)
+            }
         }
     }
 
@@ -542,6 +543,8 @@ class PinholeDialer(
     private fun derivePeerId(key: ByteArray) = readULongLe(MessageDigest.getInstance("SHA-256").digest(key), 0)
 
     private companion object {
+        const val RELAY_PROBE_INTERVAL_NANOS = 300_000_000L
+        const val RELAY_PROBE_TIMEOUT_NANOS = 5_000_000_000L
         const val PROTOCOL_PREFIX = "pinhole-v1:"
         const val PREFIX = 13
         const val FRAME_PUNC = 0x50

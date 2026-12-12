@@ -22,6 +22,7 @@ var configurations = new (string Name, string[] Args, string Path, string Result
     ("iroh-ticket-direct", ["--iroh"], "direct", "accept"),
     ("iroh-id-direct", ["--iroh", "--id"], "direct", "accept"),
     ("pinhole-relay-only", ["--relay-only", "--relay-bin", relayBin], "relay", "accept"),
+    ("pinhole-slow-relay-confirmation", ["--relay-only", "--relay-bin", relayBin], "relay", "accept"),
     ("iroh-id-relay-only", ["--iroh", "--id", "--relay-only", "--relay-bin", relayBin], "relay", "accept"),
     ("iroh-ticket-relay-only", ["--iroh", "--relay-only", "--relay-bin", relayBin], "relay", "accept"),
     ("iroh-relay-to-direct-upgrade", ["--iroh", "--id", "--relay-only", "--relay-bin", relayBin], "upgrade", "accept"),
@@ -82,7 +83,7 @@ try
         if (peer.Name == "pinhole-router-mapping" && !peer.Log.Any(line => line.StartsWith("MAPPING_VALIDATED ")))
             throw new IOException("the .NET peer did not receive the authenticated mapping candidate for the audio port");
     }
-    Console.WriteLine("PASS: all eleven C# ↔ Kotlin connection cases.");
+    Console.WriteLine($"PASS: all {configurations.Length} C# ↔ Kotlin connection cases.");
     return 0;
 }
 finally
