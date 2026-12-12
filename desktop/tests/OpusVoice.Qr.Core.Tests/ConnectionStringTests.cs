@@ -8,6 +8,37 @@ public class ConnectionStringTests
 {
     private const string ReferenceTicket =
         "pinhole1:AwPvzauJZ0UjAQECBMCoASrIIgEEywBxB8giAgECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5-gIGCg4Q";
+    private const string NetDerpTicket =
+        "pinhole1:AwPvzauJZ0UjAQECBP____8AAAUVaHR0cHM6Ly9kZXJwLmV4YW1wbGUvAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAEwAACCtBFAQECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q";
+
+    [Fact]
+    public void NetDerpTicketPreservesTheDirectCandidateAndIdentityKeys()
+    {
+        var qr = Assert.IsType<QrPayload.PinholeTicket>(QrPayload.Parse(NetDerpTicket));
+        Assert.Equal(NetDerpTicket, qr.Ticket);
+        Assert.Collection(qr.Parsed.Candidates,
+            derp => Assert.Equal("derp-relay", PayloadFormatter.DescribeKind(derp.Kind)),
+            direct =>
+            {
+                Assert.Equal(CandidateKind.Direct, direct.Kind);
+                Assert.Equal(new IPEndPoint(IPAddress.Parse("192.0.2.10"), 53317), direct.Address);
+            });
+        Assert.Equal(Enumerable.Range(1, 32).Select(value => (byte)value), qr.Parsed.StaticKey);
+        Assert.Equal(Enumerable.Range(101, 32).Select(value => (byte)value), qr.Parsed.EndpointKey);
+    }
+
+    [Fact]
+    public void DerpCandidateRequiresAValidUrlAndACompleteKey()
+    {
+        Assert.NotNull(ConnectionString.TryParse(
+            new Wire().IrohRelay("10.0.0.9", 3340, "http://[::1]:3340", 0x5A, kind: 5).Ticket(1, 0)));
+        Assert.Null(ConnectionString.TryParse(
+            new Wire().IrohRelay("10.0.0.9", 3340, "http://relay.example.org", 0x5A, kind: 5).Ticket(1, 0)));
+        Assert.Null(ConnectionString.TryParse(
+            new Wire().IrohRelay("10.0.0.9", 3340, "https://relay.example.org/?q=1", 0x5A, kind: 5).Ticket(1, 0)));
+        AssertThrows("payload is truncated",
+            new Wire().IrohRelay("10.0.0.9", 3340, "https://relay.example.org", 0x5A, keyBytes: 31, kind: 5).Ticket(1, 0));
+    }
 
     [Fact]
     public void ReferenceTicketParsesCompletely()
@@ -108,7 +139,7 @@ public class ConnectionStringTests
     [Fact]
     public void UnknownCandidateKindIsRejected()
     {
-        string ticket = new Wire().Endpoint("10.0.0.1", 6000).Kind(5).Ticket(1, 0);
+        string ticket = new Wire().Endpoint("10.0.0.1", 6000).Kind(6).Ticket(1, 0);
         ArgumentException exception = Assert.Throws<ArgumentException>(() => ConnectionString.Parse(ticket));
         Assert.Equal("unknown candidate kind", exception.Message);
     }
@@ -342,10 +373,10 @@ public class ConnectionStringTests
             return this;
         }
 
-        public Wire IrohRelay(string ip, int port, string url, int fill, int keyBytes = 32)
+        public Wire IrohRelay(string ip, int port, string url, int fill, int keyBytes = 32, int kind = 4)
         {
             Endpoint(ip, port);
-            Kind(4);
+            Kind(kind);
             ShortText(url);
             for (int i = 0; i < keyBytes; i++) _body.Add((byte)fill);
             return this;

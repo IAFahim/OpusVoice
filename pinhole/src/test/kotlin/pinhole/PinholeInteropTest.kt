@@ -55,6 +55,8 @@ class PinholeInteropTest {
                         val error = assertFailsWith<IllegalArgumentException> { dialer.connect() }
                         assertTrue(error.message.orEmpty().contains("signature"), "expected signature rejection: " + error.message)
                         assertTrue(!dialer.isConnected)
+                    } else if (parts[0] == "pinhole-slow-relay-confirmation") {
+                        confirmsMediaAfterSlowRelayReplies(dialer)
                     } else {
                         roundTrip(dialer)
                         if (gateway != null) {
@@ -90,20 +92,57 @@ class PinholeInteropTest {
         try { roundTrip(dialer) } finally { dialer.close() }
     }
 
+    private fun confirmsMediaAfterSlowRelayReplies(dialer: PinholeDialer) {
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val confirmed = CountDownLatch(2)
+        val sends = ConcurrentLinkedQueue<Triple<IrohPath, Int, Int>>()
+        dialer.connect()
+        val path = dialer.connectedPath
+        assertTrue(path is IrohPath.Relay)
+        dialer.onReceived = {
+            entered.countDown()
+            check(resume.await(10, TimeUnit.SECONDS))
+        }
+        try {
+            dialer.send(ByteArray(16))
+            assertTrue(entered.await(5, TimeUnit.SECONDS), "relay did not echo the primer")
+            dialer.onDataSent = { route, bytes, packets ->
+                sends.add(Triple(route, bytes, packets))
+                confirmed.countDown()
+            }
+            dialer.send(ByteArray(60))
+            Thread.sleep(350)
+            dialer.send(ByteArray(120))
+            assertTrue(!confirmed.await(1_200, TimeUnit.MILLISECONDS), "media confirmed before processing PONGs")
+        } finally {
+            resume.countDown()
+        }
+        assertTrue(confirmed.await(5, TimeUnit.SECONDS), "both slow relay probes must confirm media")
+        assertEquals(listOf(Triple(path, 60, 1), Triple(path, 120, 1)), sends.sortedBy { it.second })
+    }
+
     private fun roundTrip(dialer: PinholeDialer) {
         val echoes = ConcurrentLinkedQueue<ByteArray>()
         val echoed = CountDownLatch(12)
         val connected = CountDownLatch(1)
+        val sent = CountDownLatch(1)
+        val confirmations = ConcurrentLinkedQueue<Triple<IrohPath, Int, Int>>()
         run {
             dialer.onConnected = { connected.countDown() }
             dialer.onReceived = { datagram ->
                 echoes.add(datagram)
                 echoed.countDown()
             }
+            dialer.onDataSent = { path, bytes, packets ->
+                confirmations.add(Triple(path, bytes, packets))
+                sent.countDown()
+            }
 
             val address = dialer.connect()
             assertTrue(connected.await(5, TimeUnit.SECONDS), "onConnected never fired")
             assertTrue(address.port > 0, "answered path has no port")
+            assertTrue(confirmations.isEmpty(), "handshake reported media sends")
 
             assertFailsWith<IllegalArgumentException> { dialer.send(ByteArray(0)) }
             assertFailsWith<IllegalArgumentException> { dialer.send(ByteArray(1201)) }
@@ -116,6 +155,11 @@ class PinholeInteropTest {
             }
 
             assertTrue(echoed.await(15, TimeUnit.SECONDS), "expected 12 echoes, got ${echoes.size}")
+            assertTrue(sent.await(5, TimeUnit.SECONDS), "outbound media was never confirmed")
+            assertTrue(confirmations.all { (_, bytes, packets) -> bytes > 0 && packets > 0 })
+            if (dialer.connectedPath is IrohPath.Relay) {
+                assertTrue(confirmations.all { (path) -> path is IrohPath.Relay }, "wrong path for a confirmed relay send")
+            }
             val received = echoes.toList()
             assertEquals(payloads.size, received.size)
             payloads.zip(received).forEach { (sent, back) ->

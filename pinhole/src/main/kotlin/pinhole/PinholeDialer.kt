@@ -32,6 +32,7 @@ class PinholeDialer(
     var onConnected: ((InetSocketAddress) -> Unit)? = null
     var onClosed: ((String) -> Unit)? = null
     var onReceived: ((ByteArray) -> Unit)? = null
+    @Volatile var onDataSent: ((path: IrohPath, bytes: Int, packets: Int) -> Unit)? = null
     var debug: Boolean = false
     var lastRttMs: Long = -1
         private set
@@ -77,6 +78,13 @@ class PinholeDialer(
     private var acceptedPack: ByteArray? = null
     private var hsckFrame: ByteArray? = null
     private var answerPunc: ByteArray? = null
+    private data class RelaySendBatch(val bytes: Int, val packets: Int)
+    private val relaySendLock = Any()
+    private var relaySendPath: IrohPath.Relay? = null
+    private val relayProbes = mutableMapOf<Long, RelaySendBatch>()
+    private var lastRelayProbeNanos: Long? = null
+    private var unconfirmedBytes = 0
+    private var unconfirmedPackets = 0
 
     private val puncFrame = prefix(FRAME_PUNC, myToken, PREFIX + 64).also {
         Crypto.publicKey(ephPrivate).copyInto(it, PREFIX)
@@ -143,10 +151,68 @@ class PinholeDialer(
     }
 
     fun send(payload: ByteArray, offset: Int = 0, length: Int = payload.size - offset) {
-        check(isConnected) { "pinhole not connected" }
-        require(offset >= 0 && length >= 0 && offset <= payload.size - length)
-        require(length in 1..1200) { "Pinhole session datagrams must contain 1..1200 bytes" }
-        sendSealed(FRAME_DATA, payload.copyOfRange(offset, offset + length), peerPath ?: error("missing path"))
+        synchronized(relaySendLock) {
+            try {
+                check(isConnected) { "pinhole not connected" }
+                require(offset >= 0 && length >= 0 && offset <= payload.size - length)
+                require(length in 1..1200) { "Pinhole session datagrams must contain 1..1200 bytes" }
+                val path = peerPath ?: error("missing path")
+                val body = payload.copyOfRange(offset, offset + length)
+                if (onDataSent == null) {
+                    sendSealed(FRAME_DATA, body, path)
+                    return
+                }
+                when (path) {
+                    is IrohPath.Direct -> {
+                        resetRelaySends(null)
+                        sendSealed(FRAME_DATA, body, path)
+                        onDataSent?.invoke(path, length, 1)
+                    }
+                    is IrohPath.Relay -> sendTrackedRelayData(path, body)
+                }
+            } catch (e: Exception) {
+                resetRelaySends(null)
+                throw e
+            }
+        }
+    }
+
+    private fun sendTrackedRelayData(path: IrohPath.Relay, body: ByteArray) {
+        if (relaySendPath != path) resetRelaySends(path)
+        val now = System.nanoTime()
+        unconfirmedBytes += body.size
+        unconfirmedPackets++
+        if (lastRelayProbeNanos?.let { now - it < RELAY_PROBE_INTERVAL_NANOS } != true) {
+            relayProbes.keys.removeAll { now - it >= RELAY_PROBE_TIMEOUT_NANOS }
+            val data = sealedFrame(FRAME_DATA, body)
+            val ping = sealedFrame(FRAME_PING, uLongLe(now.toULong()))
+            checkSent(transport.sendRelayPair(path, data, ping))
+            lastRelayProbeNanos = now
+            relayProbes[now] = RelaySendBatch(unconfirmedBytes, unconfirmedPackets)
+            unconfirmedBytes = 0
+            unconfirmedPackets = 0
+            lastSendNanos = now
+        } else {
+            sendSealed(FRAME_DATA, body, path)
+        }
+    }
+
+    private fun resetRelaySends(path: IrohPath.Relay?) {
+        relaySendPath = path
+        relayProbes.clear()
+        lastRelayProbeNanos = null
+        unconfirmedBytes = 0
+        unconfirmedPackets = 0
+    }
+
+    private fun confirmRelaySends(from: IrohPath.Relay, timestamp: Long, now: Long) {
+        synchronized(relaySendLock) {
+            if (from != relaySendPath || from != peerPath) return
+            val batch = relayProbes.remove(timestamp) ?: return
+            if (now - timestamp < RELAY_PROBE_TIMEOUT_NANOS) {
+                onDataSent?.invoke(from, batch.bytes, batch.packets)
+            }
+        }
     }
 
     override fun close() {
@@ -211,7 +277,9 @@ class PinholeDialer(
                     FRAME_DATA -> onReceived?.invoke(plaintext)
                     FRAME_PING -> if (plaintext.size >= 8) sendSealed(FRAME_PONG, plaintext.copyOf(8), from)
                     FRAME_PONG -> if (plaintext.size >= 8) {
-                        lastRttMs = maxOf(0, (System.nanoTime() - readULongLe(plaintext, 0).toLong()) / 1_000_000)
+                        val timestamp = readULongLe(plaintext, 0).toLong()
+                        lastRttMs = maxOf(0, (now - timestamp) / 1_000_000)
+                        if (from is IrohPath.Relay && onDataSent != null) confirmRelaySends(from, timestamp, now)
                     }
                     FRAME_ANNOUNCE -> try {
                         val fresh = ConnectionString.readAnnouncement(plaintext)
@@ -281,11 +349,19 @@ class PinholeDialer(
     } catch (_: IOException) { false }
 
     private fun sendSealed(type: Int, body: ByteArray, path: IrohPath) {
+        checkSent(transport.sendTo(path, sealedFrame(type, body)))
+        lastSendNanos = System.nanoTime()
+    }
+
+    private fun sealedFrame(type: Int, body: ByteArray): ByteArray {
         val sealer = sendSealer ?: throw IllegalStateException("handshake not ready")
         val frame = prefix(type, myToken, PREFIX + 24 + body.size)
         sealer.seal(frame, PREFIX, frame.copyOf(PREFIX), body)
-        if (!transport.sendTo(path, frame)) throw IOException("iroh relay is reconnecting or its queue is full")
-        lastSendNanos = System.nanoTime()
+        return frame
+    }
+
+    private fun checkSent(sent: Boolean) {
+        if (!sent) throw IOException("iroh relay is reconnecting or its queue is full")
     }
 
     /** The worker calls this automatically; callers may also request an idle heartbeat. */
@@ -332,7 +408,7 @@ class PinholeDialer(
                 require(peer.endpointKey == null || MessageDigest.isEqual(key, peer.endpointKey))
                 listOf(IrohPath.Relay(it.relayUrl ?: return@flatMap emptyList(), IrohEncoding.hex(key)))
             }
-            CandidateKind.Relay -> emptyList() // TURN uses a different transport.
+            CandidateKind.Relay, CandidateKind.DerpRelay -> emptyList()
         }
     }
 
@@ -467,6 +543,8 @@ class PinholeDialer(
     private fun derivePeerId(key: ByteArray) = readULongLe(MessageDigest.getInstance("SHA-256").digest(key), 0)
 
     private companion object {
+        const val RELAY_PROBE_INTERVAL_NANOS = 300_000_000L
+        const val RELAY_PROBE_TIMEOUT_NANOS = 5_000_000_000L
         const val PROTOCOL_PREFIX = "pinhole-v1:"
         const val PREFIX = 13
         const val FRAME_PUNC = 0x50

@@ -46,7 +46,6 @@ import java.util.Locale
 fun TelemetryCard(
     jitterStats: JitterBufferStats,
     networkTelemetry: NetworkTelemetry,
-    isStreaming: Boolean,
     modifier: Modifier = Modifier
 ) {
     val jitterMs = jitterStats.jitterMs

@@ -14,7 +14,7 @@ export const KEY_LENGTH = 32
 
 /** NAT classification hint embedded by the publisher; symmetric means a direct punch is hopeless. */
 export type NatHint = 'unknown' | 'cone' | 'symmetric'
-export type CandidateKind = 'direct' | 'reflexive' | 'relay' | 'iroh-relay'
+export type CandidateKind = 'direct' | 'reflexive' | 'relay' | 'iroh-relay' | 'derp-relay'
 
 /** One dialable address. The minimal dialer punches direct and reflexive candidates. */
 export interface Candidate {
@@ -121,7 +121,18 @@ function formatAddress(bytes: Uint8Array): string {
 }
 
 const NAT_HINTS: Record<number, NatHint> = { 0: 'unknown', 1: 'cone', 2: 'symmetric' }
-const CANDIDATE_KINDS: Record<number, CandidateKind> = { 1: 'direct', 2: 'reflexive', 3: 'relay', 4: 'iroh-relay' }
+const CANDIDATE_KINDS: Record<number, CandidateKind> = {
+  1: 'direct', 2: 'reflexive', 3: 'relay', 4: 'iroh-relay', 5: 'derp-relay',
+}
+
+function validateRelayUrl(text: string): void {
+  const authority = /^https?:\/\/([^/?#\\]+)/i.exec(text)?.[1]
+  if (!authority || authority.includes('@') || /[?#\s\\]/.test(text)) throw new Error('invalid relay URL')
+  const url = new URL(text)
+  const host = url.hostname
+  const loopback = host === 'localhost' || host === '[::1]' || /^127(\.\d+){3}$/.test(host)
+  if (!host || (url.protocol === 'http:' && !loopback)) throw new Error('invalid relay URL')
+}
 
 /** Strict base64url charset, padding tolerated; anything else is malformed. */
 function decodeBase64Url(text: string): Uint8Array {
@@ -173,9 +184,9 @@ export function parseConnectionString(text: string): ConnectionString {
       reader.endpoint() // relay server
       reader.shortText() // username
       reader.shortText() // credential
-    } else if (kind === 'iroh-relay') {
-      reader.shortText() // relay URL
-      reader.bytes(KEY_LENGTH) // relay public key
+    } else if (kind === 'iroh-relay' || kind === 'derp-relay') {
+      validateRelayUrl(reader.shortText())
+      reader.bytes(KEY_LENGTH)
     }
     candidates.push({ kind, host: address.host, port: address.port })
   }

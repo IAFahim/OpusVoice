@@ -1,6 +1,8 @@
 package pinhole
 
 import java.net.InetAddress
+import java.net.URI
+import org.bouncycastle.util.encoders.Base64
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -14,6 +16,10 @@ class ConnectionStringTest {
     //   Reflexive 203.0.113.7:51234, static key 0x01..0x20, endpoint key 0x65..0x84.
     private val netVector =
         "pinhole1:AwPvzauJZ0UjAQECBMCoASrIIgEEywBxB8giAgECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q"
+    private val netDerpTicket =
+        "pinhole1:AwPvzauJZ0UjAQECBP____8AAAUVaHR0cHM6Ly9kZXJwLmV4YW1wbGUvAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAEwAACCtBFAQECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_gIGCg4Q"
+    private val netDerpAnnouncement =
+        Base64.decode("AgT/////AAAFFWh0dHBzOi8vZGVycC5leGFtcGxlLwECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gBMAAAgrQRQE=")
 
     @Test
     fun parsesNetGeneratedVector() {
@@ -34,6 +40,26 @@ class ConnectionStringTest {
 
         assertContentEquals(ByteArray(32) { (it + 1).toByte() }, cs.staticKey)
         assertContentEquals(ByteArray(32) { (it + 101).toByte() }, cs.endpointKey)
+    }
+
+    @Test
+    fun parsesNetDerpTicketWithDirectCandidateAndBothIdentityKeys() {
+        val cs = ConnectionString.parse(netDerpTicket)
+        assertEquals(listOf(5, 1), cs.candidates.map { it.kind.wire })
+        assertEquals(URI("https://derp.example/"), cs.candidates.first().relayUrl)
+        assertContentEquals(ByteArray(32) { (it + 1).toByte() }, cs.candidates.first().relayKey)
+        assertContentEquals(ByteArray(32) { (it + 1).toByte() }, cs.staticKey)
+        assertContentEquals(ByteArray(32) { (it + 101).toByte() }, cs.endpointKey)
+        assertEquals(netDerpTicket, cs.toString())
+    }
+
+    @Test
+    fun readsDirectCandidateAfterDerpInNetAnnouncement() {
+        val candidates = ConnectionString.readAnnouncement(netDerpAnnouncement)
+        assertEquals(listOf(5, 1), candidates.map { it.kind.wire })
+        assertEquals(InetAddress.getByName("192.0.2.10"), candidates.last().address.address)
+        assertEquals(53317, candidates.last().address.port)
+        assertContentEquals(netDerpAnnouncement, ConnectionString.writeAnnouncement(candidates))
     }
 
     @Test

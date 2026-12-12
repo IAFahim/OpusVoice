@@ -57,6 +57,7 @@ public static class PayloadFormatter
         CandidateKind.Reflexive => "reflexive",
         CandidateKind.Relay => "relay",
         CandidateKind.IrohRelay => "iroh-relay",
+        CandidateKind.DerpRelay => "derp-relay",
         _ => kind.ToString(),
     };
 

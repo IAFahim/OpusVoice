@@ -87,6 +87,7 @@ public sealed class ConnectionString : IEquatable<ConnectionString>
                 2 => CandidateKind.Reflexive,
                 3 => CandidateKind.Relay,
                 4 => CandidateKind.IrohRelay,
+                5 => CandidateKind.DerpRelay,
                 _ => throw new ArgumentException("unknown candidate kind"),
             };
             switch (kind)
@@ -97,10 +98,11 @@ public sealed class ConnectionString : IEquatable<ConnectionString>
                     reader.ShortText(); // credential
                     break;
                 case CandidateKind.IrohRelay:
+                case CandidateKind.DerpRelay:
                 {
-                    string relayUrl = reader.ShortText();      // relay URL
-                    reader.Bytes(KeyLength);                   // relay public key
-                    ValidateIrohRelayUrl(relayUrl);
+                    string relayUrl = reader.ShortText();
+                    reader.Bytes(KeyLength);
+                    ValidateRelayUrl(relayUrl);
                     break;
                 }
             }
@@ -145,23 +147,17 @@ public sealed class ConnectionString : IEquatable<ConnectionString>
         }
     }
 
-    /// <summary>
-    /// Mirrors the app's validateIrohUrl: an absolute https relay URL (http only on loopback),
-    /// with a host, no userinfo/query/fragment, at most 2048 characters. The app additionally
-    /// validates the 32-byte key as an Ed25519 point; here the key is length-checked only —
-    /// a deliberate, display-only leniency.
-    /// </summary>
-    private static void ValidateIrohRelayUrl(string text)
+    private static void ValidateRelayUrl(string text)
     {
         if (text.Length > 2048 || !Uri.TryCreate(text, UriKind.Absolute, out Uri? uri))
-            throw new ArgumentException("invalid iroh relay URL");
+            throw new ArgumentException("invalid relay URL");
 
         bool schemeOk = uri.Scheme == Uri.UriSchemeHttps
-            || (uri.Scheme == Uri.UriSchemeHttp && uri.Host is "localhost" or "127.0.0.1" or "::1");
+            || (uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback);
         if (!schemeOk || uri.Host.Length == 0
             || uri.UserInfo.Length > 0 || uri.Query.Length > 0 || uri.Fragment.Length > 0)
         {
-            throw new ArgumentException("invalid iroh relay URL");
+            throw new ArgumentException("invalid relay URL");
         }
     }
 

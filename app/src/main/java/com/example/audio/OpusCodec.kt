@@ -275,6 +275,7 @@ class OpusCodec(
                 outputIndex = activeDecoder.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
                 // -2 is INFO_OUTPUT_FORMAT_CHANGED (or -3 buffers-change): the decoder's
                 // real buffer follows — poll again instead of treating it as "no output".
+                @Suppress("DEPRECATION")
                 while (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED ||
                     outputIndex == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED
                 ) {

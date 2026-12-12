@@ -120,6 +120,9 @@ class IrohTransport(secretKeySeed: ByteArray? = null) : Closeable {
         }
     }
 
+    internal fun sendRelayPair(path: IrohPath.Relay, payload: ByteArray, followUp: ByteArray): Boolean =
+        relay(path.url).send(IrohEncoding.key(path.endpointId), payload, followUp)
+
     fun receive(timeoutMs: Long = 1000): IrohDatagram? {
         require(timeoutMs in 0..60_000)
         if (closed.get()) return null
@@ -274,15 +277,20 @@ private class IrohRelay(
         }
     }
 
-    fun send(key: ByteArray, payload: ByteArray): Boolean {
+    fun send(key: ByteArray, payload: ByteArray, followUp: ByteArray? = null): Boolean {
         if (!alive || closed.get()) return false
         val ws = socket ?: return false
         if (ws.queueSize() > 1024 * 1024) return false
+        return ws.send(relayFrame(key, payload)) &&
+            (followUp == null || ws.send(relayFrame(key, followUp)))
+    }
+
+    private fun relayFrame(key: ByteArray, payload: ByteArray): ByteString {
         val frame = ByteArray(34 + payload.size)
         frame[0] = 4
         key.copyInto(frame, 1)
         payload.copyInto(frame, 34)
-        return ws.send(frame.toByteString())
+        return frame.toByteString()
     }
 
     override fun close() {

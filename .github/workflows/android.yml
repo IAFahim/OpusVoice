@@ -77,6 +77,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: IAFahim/Pinhole.Net
+          ref: 73e50fb48c8f09f1fbb98d412a7bd8cf78fe9fd0
           path: Pinhole.Net
 
       - name: Set up .NET
