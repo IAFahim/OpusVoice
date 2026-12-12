@@ -70,6 +70,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.example.qr.QrScannerScreen
+import com.example.webrtc.TransportState
 import com.example.ui.components.AudioDspCard
 import com.example.ui.components.CodecConfigCard
 import com.example.ui.components.NetworkConfigCard
@@ -253,10 +254,7 @@ fun OpusVoiceScreen(
             // Hero Main Stream Action Card
             item {
                 HeroStreamCard(
-                    isStreaming = uiState.isStreaming,
-                    isTransmitting = uiState.isTransmitting,
-                    targetHost = uiState.targetHost,
-                    targetPort = uiState.targetPort,
+                    state = uiState,
                     onToggleStream = {
                         if (!hasMicPermission) {
                             permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -272,7 +270,7 @@ fun OpusVoiceScreen(
                 VuMeter(
                     inputDb = uiState.inputDbLevel,
                     thresholdDb = uiState.vadThresholdDb,
-                    isTransmitting = uiState.isTransmitting,
+                    isTransmitting = uiState.isTransmitting && uiState.isStreaming,
                     isMuted = uiState.isMuted,
                     transmissionMode = uiState.transmissionMode,
                     isPttPressed = uiState.isPttPressed,
@@ -286,8 +284,7 @@ fun OpusVoiceScreen(
             item {
                 TelemetryCard(
                     jitterStats = uiState.jitterBufferStats,
-                    networkTelemetry = uiState.networkTelemetry,
-                    isStreaming = uiState.isStreaming
+                    networkTelemetry = uiState.networkTelemetry
                 )
             }
 
@@ -298,7 +295,7 @@ fun OpusVoiceScreen(
                     targetPort = uiState.targetPort,
                     localPort = uiState.localPort,
                     transportState = uiState.transportState,
-                    errorMessage = uiState.transportErrorMessage,
+                    hasError = uiState.transportErrorMessage != null,
                     isLoopbackMode = uiState.isLoopbackMode,
                     isMuted = uiState.isMuted,
                     isListening = uiState.isListening,
@@ -415,12 +412,19 @@ fun OpusVoiceScreen(
 
 @Composable
 private fun HeroStreamCard(
-    isStreaming: Boolean,
-    isTransmitting: Boolean,
-    targetHost: String,
-    targetPort: Int,
+    state: OpusVoiceUiState,
     onToggleStream: () -> Unit
 ) {
+    val isStreaming = state.isStreaming
+    val error = state.transportErrorMessage
+    val status = when {
+        error != null -> "STREAM ERROR"
+        isStreaming -> "STREAMING (OPUS)"
+        state.transportState == TransportState.CONNECTING -> "CONNECTING"
+        state.isMuted && state.hasSession -> "MIC MUTED"
+        state.hasSession -> "WAITING FOR AUDIO"
+        else -> "READY TO CONNECT"
+    }
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -428,7 +432,7 @@ private fun HeroStreamCard(
         shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.cardColors(
             containerColor = if (isStreaming) {
-                if (isTransmitting) NeonEmerald.copy(alpha = 0.12f) else DiscordBlurple.copy(alpha = 0.12f)
+                NeonEmerald.copy(alpha = 0.12f)
             } else {
                 MaterialTheme.colorScheme.surfaceVariant
             }
@@ -447,18 +451,21 @@ private fun HeroStreamCard(
             ) {
                 Column {
                     Text(
-                        text = if (isStreaming) "ACTIVE VOIP SESSION" else "READY TO CONNECT",
+                        text = status,
                         style = MaterialTheme.typography.labelMedium.copy(
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 1.sp
                         ),
-                        color = if (isStreaming) NeonEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = when {
+                            error != null -> CrimsonError
+                            isStreaming -> NeonEmerald
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
-                    Text(
-                        text = "Target: $targetHost:$targetPort",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                    val detail = error ?: state.networkTelemetry.targetAddress.takeIf { it.isNotEmpty() }
+                    if (detail != null) {
+                        Text(text = detail, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
 
                 Box(
@@ -479,18 +486,22 @@ private fun HeroStreamCard(
                     .testTag("toggle_stream_button"),
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isStreaming) CrimsonError else DiscordBlurple
+                    containerColor = if (state.hasSession) CrimsonError else DiscordBlurple
                 )
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = if (isStreaming) Icons.Default.Stop else Icons.Default.PlayArrow,
-                        contentDescription = if (isStreaming) "Stop Streaming" else "Start Streaming",
+                        imageVector = if (state.hasSession) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        contentDescription = if (state.hasSession) "Stop Streaming" else "Start Streaming",
                         modifier = Modifier.size(24.dp)
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = if (isStreaming) "DISCONNECT / STOP STREAM" else "START STREAMING TO $targetHost",
+                        text = when {
+                            state.hasSession -> "DISCONNECT"
+                            state.usePinhole -> "CONNECT VIA PINHOLE"
+                            else -> "START STREAMING"
+                        },
                         style = MaterialTheme.typography.titleMedium.copy(
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 0.5.sp

@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.audio.AudioConfig
@@ -14,6 +15,7 @@ import com.example.webrtc.JitterBuffer
 import com.example.webrtc.JitterBufferStats
 import com.example.webrtc.NetworkTelemetry
 import com.example.webrtc.RtpPacket
+import com.example.webrtc.RtpSendActivity
 import com.example.webrtc.TransportState
 import com.example.webrtc.UdpTransport
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import pinhole.PinholeDialer
+import pinhole.IrohPath
 import com.example.network.pinholeRouterMapping
 import com.example.network.PinholeLanBrowser
 import pinhole.LanReceiver
@@ -44,7 +47,6 @@ data class OpusVoiceUiState(
     val isDarkMode: Boolean = true,
 
     // Streaming & Audio States
-    val isStreaming: Boolean = false,
     val isListening: Boolean = true,
     val isMuted: Boolean = false,
     val isLoopbackMode: Boolean = false,
@@ -89,14 +91,16 @@ data class OpusVoiceUiState(
     // Pinhole transport (NAT traversal + E2E encryption via a connection string)
     val usePinhole: Boolean = false,
     val pinholeTicket: String = "",
-    val isPinholeConnected: Boolean = false,
     val lanDiscoveryEnabled: Boolean = true,
     val nearbyReceivers: List<LanReceiver> = emptyList(),
     val lanDiscoveryError: String? = null,
 
     // User Message / Snackbar
     val userNotice: String? = null
-)
+) {
+    val isStreaming: Boolean get() = networkTelemetry.targetAddress.isNotEmpty()
+    val hasSession: Boolean get() = transportState == TransportState.CONNECTING || transportState == TransportState.CONNECTED
+}
 
 class OpusVoiceViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -108,38 +112,9 @@ class OpusVoiceViewModel(application: Application) : AndroidViewModel(applicatio
     private val jitterBuffer = JitterBuffer()
     private var opusCodec: OpusCodec = OpusCodec(bitrate = AudioConfig.DEFAULT_BITRATE)
 
-    private val udpTransport = UdpTransport(
-        onPacketReceived = { packet ->
-            handleIncomingRtpPacket(packet)
-        },
-        onStateChanged = { state, errorMsg ->
-            _uiState.update {
-                it.copy(
-                    transportState = state,
-                    transportErrorMessage = errorMsg
-                )
-            }
-        },
-        onBoundPort = { requested, bound ->
-            if (bound != requested) {
-                _uiState.update {
-                    it.copy(
-                        localPort = bound,
-                        userNotice = "Port $requested was busy — receiving on $bound instead"
-                    )
-                }
-            } else {
-                _uiState.update { it.copy(localPort = bound) }
-            }
-        }
-    )
-
     private val audioRecorder = AudioRecorder(
         dspManager = dspManager,
         codec = opusCodec,
-        onRtpPacketReady = { packet ->
-            handleOutgoingRtpPacket(packet)
-        },
         onAudioLevelUpdate = { db, peak, isTransmitting ->
             _uiState.update {
                 it.copy(
@@ -165,14 +140,15 @@ class OpusVoiceViewModel(application: Application) : AndroidViewModel(applicatio
     )
 
     private var telemetryJob: Job? = null
-    @Volatile private var pinholeDialer: PinholeDialer? = null
+    @Volatile private var sessionActivity: RtpSendActivity? = null
+    private var udpTransport: UdpTransport? = null
+    private var pinholeDialer: PinholeDialer? = null
     private var pinholeConnectJob: Job? = null
     @Volatile private var lanBrowser: PinholeLanBrowser? = null
     private var discoveryForeground = false
 
     // One-shot diagnostics for silent-failure paths the user would otherwise never see.
     private var gatedIncomingNotified = false
-    private var pinholeOversizeNotified = false
     // AEC state saved while loopback mutes it, restored when loopback ends.
     private var aecBeforeLoopback: Boolean? = null
 
@@ -201,12 +177,20 @@ class OpusVoiceViewModel(application: Application) : AndroidViewModel(applicatio
         telemetryJob = viewModelScope.launch {
             while (isActive) {
                 delay(120)
-                // Pinhole maintains its NAT mapping on its own network worker.
-                val netTelemetry = udpTransport.getTelemetry()
+                val state = _uiState.value
+                val expectingAudio = !state.isMuted && when (state.transmissionMode) {
+                    TransmissionMode.CONTINUOUS -> true
+                    TransmissionMode.PUSH_TO_TALK -> state.isPttPressed
+                    TransmissionMode.VOICE_ACTIVITY -> state.isTransmitting
+                }
+                val activity = if (state.transportState == TransportState.CONNECTED) {
+                    sessionActivity?.snapshot(expectingAudio)
+                } else null
                 val jbStats = jitterBuffer.getSnapshot()
                 _uiState.update {
                     it.copy(
-                        networkTelemetry = netTelemetry,
+                        networkTelemetry = activity?.telemetry ?: NetworkTelemetry(),
+                        transportErrorMessage = if (activity != null) activity.error else it.transportErrorMessage,
                         jitterBufferStats = jbStats
                     )
                 }
@@ -222,37 +206,6 @@ class OpusVoiceViewModel(application: Application) : AndroidViewModel(applicatio
                 it.copy(userNotice = "Speaker unavailable — AudioTrack failed to start; playback is off")
             }
         }
-    }
-
-    private fun handleOutgoingRtpPacket(packet: RtpPacket) {
-        if (_uiState.value.isLoopbackMode) {
-            // Self-test: feed packet directly through jitter buffer
-            jitterBuffer.push(packet)
-        }
-        val dialer = pinholeDialer
-        if (dialer != null && dialer.isConnected) {
-            // Same RTP bytes, tunneled through the encrypted Pinhole session. The session
-            // caps a datagram at 1200 bytes — a 1287-byte worst-case Opus frame + RTP
-            // header would be rejected, so drop it here and say so instead of losing TX
-            // silently inside the dialer.
-            val bytes = packet.toByteArray()
-            if (bytes.size > 1200) {
-                if (!pinholeOversizeNotified) {
-                    pinholeOversizeNotified = true
-                    _uiState.update {
-                        it.copy(userNotice = "Frame too large for Pinhole (${bytes.size} B > 1200) — lower the bitrate")
-                    }
-                }
-                return
-            }
-            try {
-                dialer.send(bytes)
-            } catch (_: Exception) {
-            }
-            return
-        }
-        // Send to network target via UDP
-        udpTransport.sendPacket(packet)
     }
 
     private fun handleIncomingRtpPacket(packet: RtpPacket) {
@@ -275,169 +228,171 @@ class OpusVoiceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun startStreaming() {
         val state = _uiState.value
-
-        if (state.usePinhole) {
-            startPinholeStreaming(state.pinholeTicket)
+        if (state.hasSession) return
+        if (state.usePinhole && state.pinholeTicket.isBlank()) {
+            _uiState.update {
+                it.copy(transportState = TransportState.ERROR,
+                    transportErrorMessage = "Paste a Pinhole ticket or iroh endpoint ID/ticket first")
+            }
             return
         }
 
-        val host = state.targetHost
-        val port = state.targetPort
-
-        // Fresh one-shot diagnostics for this session.
+        val activity = RtpSendActivity(SystemClock::elapsedRealtime)
+        sessionActivity = activity
         gatedIncomingNotified = false
-        pinholeOversizeNotified = false
-
-        // 1. Start UDP Transport
-        udpTransport.start(host, port, state.localPort)
-
-        // 2. Fresh jitter buffer for every session — restarts mint new sequence numbers,
-        //    and stale playout state would classify every loopback/incoming packet as
-        //    "late" and drop it (received counts climb, speaker stays silent).
         jitterBuffer.reset()
-        if (state.isListening) {
-            startPlayerOrNotice()
+        _uiState.update {
+            it.copy(transportState = TransportState.CONNECTING, transportErrorMessage = null,
+                networkTelemetry = NetworkTelemetry(), userNotice = null)
         }
-
-        // 3. Start Audio Recorder
-        val started = audioRecorder.startRecording()
-        if (started) {
-            _uiState.update {
-                it.copy(
-                    isStreaming = true,
-                    userNotice = "Streaming to $host:$port"
-                )
-            }
+        if (state.usePinhole) {
+            startPinholeStreaming(state.pinholeTicket, activity)
         } else {
-            _uiState.update {
-                it.copy(
-                    isStreaming = false,
-                    userNotice = "AudioRecord failed to start. Check mic permissions."
-                )
-            }
+            startUdpStreaming(state, activity)
         }
     }
 
-    private fun startPinholeStreaming(ticket: String) {
-        if (pinholeConnectJob?.isActive == true || pinholeDialer?.isConnected == true) return
-        if (ticket.isBlank()) {
+    private fun startUdpStreaming(state: OpusVoiceUiState, activity: RtpSendActivity) {
+        try {
+            val udp = UdpTransport(state.targetHost, state.targetPort, state.localPort, activity,
+                onPacketReceived = { if (sessionActivity === activity) handleIncomingRtpPacket(it) },
+                onFailure = { reason -> reportSessionFailure(activity, reason) })
+            udpTransport = udp
             _uiState.update {
-                it.copy(isStreaming = false, userNotice = "Paste a Pinhole ticket or iroh endpoint ID/ticket first")
+                it.copy(localPort = udp.localPort, userNotice = if (state.localPort != udp.localPort) {
+                    "Port ${state.localPort} was busy — receiving on ${udp.localPort} instead"
+                } else null)
             }
-            return
+            startSessionAudio(activity)
+        } catch (e: Exception) {
+            finishSession("UDP: ${e.message ?: "could not start transport"}")
         }
-        _uiState.update {
-            it.copy(transportState = TransportState.CONNECTING, transportErrorMessage = null,
-                userNotice = "Resolving peer and connecting…")
-        }
+    }
+
+    private fun startPinholeStreaming(ticket: String, activity: RtpSendActivity) {
         pinholeConnectJob = viewModelScope.launch(Dispatchers.IO) {
             var dialer: PinholeDialer? = null
+            var attached = false
             try {
                 val connecting = PinholeDialer(ticket.trim(), portMapping = pinholeRouterMapping(getApplication()))
-                connecting.debug = true
                 dialer = connecting
-                connecting.onReceived = { bytes ->
-                    if (pinholeDialer === connecting) {
-                        RtpPacket.parse(bytes)?.let { handleIncomingRtpPacket(it) }
+                connecting.onDataSent = { path, bytes, packets ->
+                    val label = when (path) {
+                        is IrohPath.Direct -> "Direct ${path.address}"
+                        is IrohPath.Relay -> "Relay ${path.url.host}"
                     }
+                    activity.sent(label, bytes, packets)
                 }
-                connecting.onConnected = {
-                    if (pinholeDialer === connecting) {
-                        _uiState.update {
-                            if (pinholeDialer !== connecting || !connecting.isConnected) it
-                            else it.copy(isPinholeConnected = true, transportState = TransportState.CONNECTED,
-                                userNotice = "Pinhole session established (encrypted)")
+                connecting.onReceived = { bytes ->
+                    if (sessionActivity === activity) {
+                        RtpPacket.parse(bytes)?.let {
+                            activity.received(bytes.size)
+                            handleIncomingRtpPacket(it)
                         }
                     }
                 }
                 connecting.onClosed = { reason ->
-                    viewModelScope.launch(Dispatchers.Main) {
-                        if (pinholeDialer === connecting) {
-                            pinholeDialer = null
-                            audioRecorder.stopRecording()
-                            audioPlayer.stop()
-                            _uiState.update {
-                                it.copy(isStreaming = false, isPinholeConnected = false,
-                                    transportState = if (reason == "closed") TransportState.DISCONNECTED else TransportState.ERROR,
-                                    transportErrorMessage = if (reason == "closed") null else reason)
-                            }
-                        }
-                    }
+                    reportSessionFailure(activity, "Pinhole: $reason")
                 }
-                withContext(Dispatchers.Main) { pinholeDialer = connecting }
+                withContext(Dispatchers.Main) {
+                    if (sessionActivity === activity) pinholeDialer = connecting
+                }
                 connecting.connect()
                 withContext(Dispatchers.Main) {
-                    if (pinholeDialer !== connecting) return@withContext
-                    // Fresh jitter buffer per session (restarts mint new sequence numbers).
-                    jitterBuffer.reset()
-                    if (_uiState.value.isListening) {
-                        startPlayerOrNotice()
-                    }
-                    val started = audioRecorder.startRecording()
-                    if (!started) {
-                        audioPlayer.stop()
-                        connecting.close()
-                        pinholeDialer = null
-                    }
-                    _uiState.update {
-                        it.copy(isStreaming = started, isPinholeConnected = started,
-                            transportState = if (started) TransportState.CONNECTED else TransportState.ERROR,
-                            userNotice = if (started) "Streaming via Pinhole" else "AudioRecord failed to start. Check mic permissions.")
-                    }
+                    if (sessionActivity !== activity) return@withContext
+                    attached = true
+                    startSessionAudio(activity)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                dialer?.close()
-                if (e is CancellationException) throw e
-                if (pinholeDialer === dialer) {
-                    pinholeDialer = null
-                    _uiState.update {
-                        it.copy(isStreaming = false, isPinholeConnected = false, transportState = TransportState.ERROR,
-                            transportErrorMessage = "Pinhole: " + e.message)
-                    }
-                }
+                reportSessionFailure(activity, "Pinhole: ${e.message ?: "connection failed"}")
+            } finally {
+                if (!attached) dialer?.close()
             }
         }
     }
 
-    fun stopStreaming() {
+    private fun startSessionAudio(activity: RtpSendActivity) {
+        if (_uiState.value.isListening) startPlayerOrNotice()
+        val error = startRecorder(activity)
+        if (error == null) {
+            _uiState.update { it.copy(transportState = TransportState.CONNECTED) }
+        } else {
+            finishSession(error)
+        }
+    }
+
+    private fun startRecorder(activity: RtpSendActivity): String? {
+        val dialer = pinholeDialer
+        val udp = udpTransport
+        return audioRecorder.startRecording(onRtpPacketReady = { packet ->
+            if (sessionActivity === activity) {
+                if (_uiState.value.isLoopbackMode) jitterBuffer.push(packet)
+                if (dialer != null) {
+                    val bytes = packet.toByteArray()
+                    try {
+                        dialer.send(bytes)
+                    } catch (e: Exception) {
+                        val reason = if (bytes.size > 1_200) {
+                            "Frame too large for Pinhole (${bytes.size} B > 1200) — lower the bitrate"
+                        } else {
+                            "Pinhole send: ${e.message ?: "send failed"}"
+                        }
+                        activity.failed(reason)
+                    }
+                } else {
+                    udp?.sendPacket(packet)
+                }
+            }
+        }, onFailure = { reason -> reportSessionFailure(activity, reason) })
+    }
+
+    private fun reportSessionFailure(activity: RtpSendActivity, reason: String) {
+        viewModelScope.launch(Dispatchers.Main) {
+            if (sessionActivity === activity) finishSession(reason)
+        }
+    }
+
+    private fun closeSession() {
+        sessionActivity = null
         pinholeConnectJob?.cancel()
         pinholeConnectJob = null
         audioRecorder.stopRecording()
         audioPlayer.stop()
         pinholeDialer?.close()
         pinholeDialer = null
-        udpTransport.stop()
+        udpTransport?.close()
+        udpTransport = null
         jitterBuffer.reset()
+    }
 
+    private fun finishSession(error: String?) {
+        closeSession()
         val wasLoopback = _uiState.value.isLoopbackMode
         _uiState.update {
             it.copy(
-                isStreaming = false,
                 isTransmitting = false,
-                // Loopback is a self-test, not a sticky preference: leaving it armed
-                // after stop means the next Start immediately feeds back through the
-                // speaker. Disarm it so a fresh session is always a normal stream.
                 isLoopbackMode = false,
-                isPinholeConnected = false,
-                transportState = TransportState.DISCONNECTED,
-                transportErrorMessage = null,
+                transportState = if (error == null) TransportState.DISCONNECTED else TransportState.ERROR,
+                transportErrorMessage = error,
+                networkTelemetry = NetworkTelemetry(),
                 inputDbLevel = -80f,
                 outputDbLevel = -80f,
-                userNotice = if (wasLoopback) "Stream stopped — loopback disarmed" else "Stream stopped"
+                userNotice = when {
+                    error != null -> null
+                    wasLoopback -> "Stream stopped — loopback disarmed"
+                    else -> "Stream stopped"
+                }
             )
         }
-
-        // After isStreaming flips false, or the profile swap restarts the mic
-        // and leaves it recording while the app is idle.
         restoreNetworkVoiceProfile()
     }
 
+    fun stopStreaming() = finishSession(null)
+
     fun toggleStreaming() {
-        if (_uiState.value.isStreaming) {
-            stopStreaming()
-        } else {
-            startStreaming()
-        }
+        if (_uiState.value.hasSession) stopStreaming() else startStreaming()
     }
 
     fun setPttPressed(pressed: Boolean) {
@@ -479,7 +434,7 @@ class OpusVoiceViewModel(application: Application) : AndroidViewModel(applicatio
                 isLoopbackMode = newLoopback,
                 userNotice = when {
                     !newLoopback -> "Loopback disabled"
-                    !_uiState.value.isStreaming -> "Loopback armed — start streaming to hear yourself"
+                    _uiState.value.transportState != TransportState.CONNECTED -> "Loopback armed — start streaming to hear yourself"
                     else -> "Loopback active (monitor mic, AEC parked — wear headphones to avoid feedback howl)"
                 }
             )
@@ -515,12 +470,10 @@ class OpusVoiceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun restartRecorderIfStreaming() {
-        if (!_uiState.value.isStreaming) return
+        if (_uiState.value.transportState != TransportState.CONNECTED) return
+        val activity = sessionActivity ?: return
         audioRecorder.stopRecording()
-        if (!audioRecorder.startRecording()) {
-            stopStreaming()
-            _uiState.update { it.copy(userNotice = "Microphone could not restart for the new profile.") }
-        }
+        startRecorder(activity)?.let { finishSession(it) }
     }
 
     fun toggleDarkMode() {
@@ -620,7 +573,7 @@ class OpusVoiceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun selectLanReceiver(receiver: LanReceiver) {
-        if (_uiState.value.isStreaming || pinholeConnectJob?.isActive == true) return
+        if (_uiState.value.hasSession) return
         if (!_uiState.value.nearbyReceivers.contains(receiver)) return
         _uiState.update { it.copy(usePinhole = true, pinholeTicket = receiver.ticket,
             userNotice = "Receiver selected — press Start to stream") }
@@ -628,6 +581,11 @@ class OpusVoiceViewModel(application: Application) : AndroidViewModel(applicatio
 
     /** Applies a scanned QR code: fills the fields the payload addresses, nothing else. */
     fun handleQrPayload(payload: QrPayload) {
+        when (payload) {
+            is QrPayload.IrohEndpoint, is QrPayload.PinholeTicket -> setUsePinhole(true)
+            is QrPayload.UdpEndpoint -> setUsePinhole(false)
+            is QrPayload.Unknown -> Unit
+        }
         _uiState.update {
             when (payload) {
                 is QrPayload.PinholeTicket -> it.copy(
@@ -667,10 +625,6 @@ class OpusVoiceViewModel(application: Application) : AndroidViewModel(applicatio
                 userNotice = "Loaded preset: ${preset.title}"
             )
         }
-        if (_uiState.value.isStreaming) {
-            udpTransport.targetHost = preset.host
-            udpTransport.targetPort = preset.port
-        }
     }
 
     fun clearNotice() {
@@ -680,11 +634,7 @@ class OpusVoiceViewModel(application: Application) : AndroidViewModel(applicatio
     override fun onCleared() {
         super.onCleared()
         telemetryJob?.cancel()
-        pinholeConnectJob?.cancel()
-        audioRecorder.stopRecording()
-        audioPlayer.stop()
-        udpTransport.stop()
-        pinholeDialer?.close()
+        closeSession()
         lanBrowser?.close()
         lanBrowser = null
         dspManager.release()

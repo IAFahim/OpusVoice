@@ -29,7 +29,6 @@ class AudioRecorder(
     // bitrate change); the capture loop reads it fresh on every frame. Volatile:
     // the swap happens on the main thread, the read on the IO capture thread.
     @Volatile var codec: OpusCodec,
-    private val onRtpPacketReady: (RtpPacket) -> Unit,
     private val onAudioLevelUpdate: (db: Float, peak: Float, isTransmitting: Boolean) -> Unit
 ) {
     companion object {
@@ -41,11 +40,11 @@ class AudioRecorder(
     private val scope = CoroutineScope(Dispatchers.IO)
 
     // Streaming state
-    var isRecording: Boolean = false
+    @Volatile var isRecording: Boolean = false
         private set
-    var isMuted: Boolean = false
-    var transmissionMode: TransmissionMode = TransmissionMode.VOICE_ACTIVITY
-    var isPttPressed: Boolean = false
+    @Volatile var isMuted: Boolean = false
+    @Volatile var transmissionMode: TransmissionMode = TransmissionMode.VOICE_ACTIVITY
+    @Volatile var isPttPressed: Boolean = false
 
     // WebRTC RTP session state. sequenceNumber/rtpTimestamp persist across restarts:
     // re-randomizing on a mid-session recorder restart makes the jitter buffer see a
@@ -65,17 +64,17 @@ class AudioRecorder(
     var audioSource: Int = MediaRecorder.AudioSource.VOICE_COMMUNICATION
 
     @SuppressLint("MissingPermission")
-    fun startRecording(): Boolean {
-        if (isRecording) return true
-
-        val minBufferSize = AudioRecord.getMinBufferSize(
-            AudioConfig.SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        val bufferSize = (AudioConfig.FRAME_BYTES * 4).coerceAtLeast(minBufferSize)
+    fun startRecording(onRtpPacketReady: (RtpPacket) -> Unit, onFailure: (String) -> Unit): String? {
+        if (isRecording) return null
 
         try {
+            val minBufferSize = AudioRecord.getMinBufferSize(
+                AudioConfig.SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            check(minBufferSize > 0) { "unsupported capture format ($minBufferSize)" }
+            val bufferSize = (AudioConfig.FRAME_BYTES * 4).coerceAtLeast(minBufferSize)
             val record = AudioRecord(
                 audioSource,
                 AudioConfig.SAMPLE_RATE,
@@ -84,36 +83,38 @@ class AudioRecorder(
                 bufferSize
             )
 
-            if (record.state != AudioRecord.STATE_INITIALIZED) {
-                Log.e(TAG, "AudioRecord failed to initialize")
-                record.release()
-                return false
-            }
+            audioRecord = record
+            check(record.state == AudioRecord.STATE_INITIALIZED) { "microphone failed to initialize" }
 
             // Bind hardware AEC, NS, AGC to the audio session ID
             dspManager.attachToAudioSession(record.audioSessionId)
 
             record.startRecording()
-            audioRecord = record
+            check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "microphone did not start recording" }
             isRecording = true
 
             recordingJob = scope.launch {
-                runCaptureLoop(record)
+                try {
+                    runCaptureLoop(record, onRtpPacketReady)
+                } catch (e: Exception) {
+                    if (isActive) onFailure("AudioRecord: ${e.message ?: "capture failed"}")
+                }
             }
             Log.i(TAG, "VoIP Audio recording started successfully")
-            return true
+            return null
         } catch (e: Exception) {
             Log.e(TAG, "Error starting AudioRecord", e)
-            return false
+            stopRecording()
+            return "AudioRecord: ${e.message ?: e.javaClass.simpleName}"
         }
     }
 
-    private fun runCaptureLoop(record: AudioRecord) {
+    private fun CoroutineScope.runCaptureLoop(record: AudioRecord, onRtpPacketReady: (RtpPacket) -> Unit) {
         val sampleBuffer = ShortArray(AudioConfig.SAMPLES_PER_FRAME)
 
-        while (scope.isActive && isRecording) {
+        while (isActive) {
             var readSamples = 0
-            while (readSamples < AudioConfig.SAMPLES_PER_FRAME && scope.isActive && isRecording) {
+            while (readSamples < AudioConfig.SAMPLES_PER_FRAME && isActive) {
                 val read = record.read(
                     sampleBuffer,
                     readSamples,
@@ -122,12 +123,11 @@ class AudioRecorder(
                 if (read > 0) {
                     readSamples += read
                 } else if (read < 0) {
-                    Log.e(TAG, "AudioRecord read error: $read")
-                    break
+                    error("read failed ($read)")
                 }
             }
 
-            if (readSamples != AudioConfig.SAMPLES_PER_FRAME) continue
+            if (!isActive || readSamples != AudioConfig.SAMPLES_PER_FRAME) break
 
             // 1. Process DSP effects (AEC, NS, software AGC, RMS/dB, VAD)
             val dspResult = dspManager.processPcmFrame(sampleBuffer, readSamples)
@@ -146,7 +146,7 @@ class AudioRecorder(
                 // 3. Compress / Encode to Opus
                 val encodedBytes = codec.encode(sampleBuffer, readSamples)
 
-                if (encodedBytes.isNotEmpty()) {
+                if (encodedBytes.isNotEmpty() && isActive) {
                     // 4. Wrap into RFC 3550 RTP Packet
                     val packet = RtpPacket(
                         version = 2,
@@ -175,12 +175,14 @@ class AudioRecorder(
         recordingJob?.cancel()
         recordingJob = null
 
+        val record = audioRecord
+        audioRecord = null
         try {
-            audioRecord?.stop()
-            audioRecord?.release()
-            audioRecord = null
+            if (record?.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
         } catch (e: Exception) {
             Log.e(TAG, "Error stopping AudioRecord", e)
+        } finally {
+            record?.release()
         }
 
         dspManager.release()

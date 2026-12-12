@@ -63,7 +63,7 @@ fun NetworkConfigCard(
     targetPort: Int,
     localPort: Int,
     transportState: TransportState,
-    errorMessage: String?,
+    hasError: Boolean,
     isLoopbackMode: Boolean,
     isMuted: Boolean,
     isListening: Boolean,
@@ -86,8 +86,8 @@ fun NetworkConfigCard(
     onListenToggle: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val (statusLabel, statusColor) = when (transportState) {
-        TransportState.CONNECTED -> (if (usePinhole) "Active (Pinhole)" else "Active (UDP)") to NeonEmerald
+    val (statusLabel, statusColor) = if (hasError) "Error" to CrimsonError else when (transportState) {
+        TransportState.CONNECTED -> "Connected" to NeonEmerald
         TransportState.CONNECTING -> "Connecting..." to AmberWarning
         TransportState.DISCONNECTED -> "Idle" to MaterialTheme.colorScheme.onSurfaceVariant
         TransportState.ERROR -> "Error" to CrimsonError
@@ -150,15 +150,6 @@ fun NetworkConfigCard(
                         )
                     }
                 }
-            }
-
-            if (errorMessage != null) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = errorMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = CrimsonError
-                )
             }
 
             Spacer(modifier = Modifier.height(14.dp))

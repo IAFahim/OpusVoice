@@ -37,7 +37,12 @@ try
         var process = Process.Start(start) ?? throw new IOException("failed to start echo peer");
         var log = new ConcurrentQueue<string>();
         var lines = Channel.CreateUnbounded<string>();
-        process.OutputDataReceived += (_, e) => { if (e.Data is { } line) { log.Enqueue(line); lines.Writer.TryWrite(line); } };
+        process.OutputDataReceived += (_, e) =>
+        {
+            if (e.Data is not { } line) return;
+            if (!line.StartsWith("TICKET=")) log.Enqueue(line);
+            lines.Writer.TryWrite(line);
+        };
         process.ErrorDataReceived += (_, e) => { if (e.Data is { } line) log.Enqueue(line); };
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
